@@ -78,12 +78,15 @@ var _ Backend = (*backend.Client)(nil)
 //     return real source-to-destination UID pairs, and the destination's
 //     UIDVALIDITY comes from the folder record resolving the destination
 //     already fetched. Nothing in the response code is invented.
+//   - SPECIAL-USE (RFC 6154) exposes the supported LIST selection and return
+//     options. CREATE-SPECIAL-USE is separate and is not supported.
 //
 // APPENDUID, UIDPLUS's third part, does not arise: APPEND is not served.
 func ServerCaps() imap.CapSet {
 	return imap.CapSet{
-		imap.CapIMAP4rev1: {},
-		imap.CapMove:      {},
-		imap.CapUIDPlus:   {},
+		imap.CapIMAP4rev1:  {},
+		imap.CapMove:       {},
+		imap.CapUIDPlus:    {},
+		imap.CapSpecialUse: {},
 	}
 }

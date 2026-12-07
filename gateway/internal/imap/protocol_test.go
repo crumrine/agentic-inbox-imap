@@ -414,3 +414,74 @@ func TestLogoutOverTheWire(t *testing.T) {
 	}
 	requireOK(t, lines)
 }
+
+func TestSpecialUseDiscoveryAndSpamTransfer(t *testing.T) {
+	be := newFakeBackend(t)
+	be.folders = append(be.folders, backend.Folder{ID: "spam", Name: "Spam", UIDValidity: 42, UIDNext: 1}, backend.Folder{ID: "custom", Name: "Projects", UIDValidity: 43, UIDNext: 1})
+	be.messages["spam"] = nil
+	attachmentMIME := strings.Replace(rawMsg9, "--bnd42--", "--bnd42\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=sample.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nAAECAwQ=\r\n--bnd42--", 1)
+	be.raw["inbox"][9] = attachmentMIME
+	for i := range be.messages["inbox"] {
+		if be.messages["inbox"][i].UID == 9 {
+			be.messages["inbox"][i].RFC822Size = int64(len(attachmentMIME))
+		}
+	}
+	c := startRawClient(t, be, WithPollInterval(0))
+	requireOK(t, c.do("LOGIN %s %s", testMailbox, testPassword))
+	caps := strings.Join(c.do("CAPABILITY"), " ")
+	if !strings.Contains(caps, " SPECIAL-USE") || strings.Contains(caps, " CREATE-SPECIAL-USE") {
+		t.Fatalf("unexpected capabilities: %s", caps)
+	}
+	for _, command := range []string{`LIST "" "*"`, `LSUB "" "*"`, `LIST "" "*" RETURN (SPECIAL-USE)`, `LIST (SPECIAL-USE) "" "*"`} {
+		lines := c.do("%s", command)
+		requireOK(t, lines)
+		joined := strings.Join(lines, "\n")
+		if !strings.Contains(joined, `\Junk`) || !strings.Contains(joined, `"Spam"`) || strings.Contains(joined, `"Junk"`) {
+			t.Errorf("%s: %q", command, lines)
+		}
+		if strings.HasPrefix(command, "LIST (SPECIAL-USE)") && (strings.Contains(joined, `"Projects"`) || strings.Contains(joined, " INBOX")) {
+			t.Errorf("special-use selection included ordinary mailbox: %q", lines)
+		}
+	}
+	requireOK(t, c.do("SELECT INBOX"))
+	for _, dest := range []string{"Junk", "projects", "Missing"} {
+		lines := c.do("UID MOVE 9 %s", dest)
+		requireNo(t, lines)
+		if !strings.Contains(lastLine(lines), "TRYCREATE") {
+			t.Errorf("missing TRYCREATE: %q", lines)
+		}
+	}
+	lines := c.do("UID MOVE 9 Spam")
+	requireOK(t, lines)
+	if !strings.Contains(strings.Join(lines, "\n"), "COPYUID 42 9 1") {
+		t.Errorf("MOVE: %q", lines)
+	}
+	if got := be.uidsIn("inbox"); !equalUint32s(got, []uint32{5, 12}) {
+		t.Errorf("source: %v", got)
+	}
+	lines = c.do("UID COPY 5 Spam")
+	requireOK(t, lines)
+	if !strings.Contains(lastLine(lines), "COPYUID 42 5 2") {
+		t.Errorf("COPY: %q", lines)
+	}
+	requireOK(t, c.do(`UID STORE 5 +FLAGS.SILENT (\Deleted)`))
+	requireOK(t, c.do("UID EXPUNGE 5"))
+	if got := be.uidsIn("inbox"); !equalUint32s(got, []uint32{12}) {
+		t.Errorf("fallback source: %v", got)
+	}
+	if got := be.uidsIn("spam"); !equalUint32s(got, []uint32{1, 2}) {
+		t.Errorf("destination: %v", got)
+	}
+	if be.raw["spam"][1] != attachmentMIME || be.raw["spam"][2] != rawMsg5 {
+		t.Error("raw MIME changed on transfer")
+	}
+	requireOK(t, c.do("SELECT Spam"))
+	lines = c.do("UID MOVE 1 INBOX")
+	requireOK(t, lines)
+	if !strings.Contains(strings.Join(lines, "\n"), "COPYUID 1712345678 1 13") {
+		t.Errorf("recovery: %q", lines)
+	}
+	if be.raw["inbox"][13] != attachmentMIME {
+		t.Error("raw MIME changed on recovery")
+	}
+}
