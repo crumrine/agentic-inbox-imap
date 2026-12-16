@@ -152,8 +152,10 @@ advertised on one.
 
 Every message is streamed to `POST /api/imap/v1/{mailbox}/submit`, never
 buffered, which is what puts it through `validateSender`, the per-mailbox
-rate limit and the Sent folder. `MAIL FROM` must equal the authenticated
-mailbox and is rejected before DATA, so a client is told before it uploads.
+rate limit and the Sent folder. The gateway rejects a null return
+path. The Worker validates both `MAIL FROM` and the message's `From` against
+the authenticated mailbox and its current aliases. A denied sender gets a
+550 after DATA.
 `SIZE 5242880` is advertised, matching Cloudflare's outbound cap, so an
 oversize message is refused up front rather than after the upload.
 
@@ -163,9 +165,6 @@ the statuses the contract defines as the client's own fault are permanent
 including anything unrecognised, is a 451 so the client queues and retries.
 Losing a message the user wrote is worse than a retry loop, which is at
 least visible.
-
-The `From:` header is **not** checked here, only the envelope sender. See
-`internal/smtp/smtp.go` for why.
 
 Both listeners are independently optional and neither can stop IMAP from
 starting. `AGENTIC_SMTP_ADDR` (465) and `AGENTIC_SMTP_STARTTLS_ADDR` (587)

@@ -7,6 +7,8 @@ package smtp
 import (
 	"strings"
 	"testing"
+
+	"github.com/crumrine/agentic-inbox-imap/gateway/internal/backend"
 )
 
 // hasAuthCapability looks for an AUTH capability line in an EHLO reply.
@@ -188,11 +190,14 @@ func TestSTARTTLSAppliesTheSameSenderCheck(t *testing.T) {
 	requireCode(t, c.do("EHLO client.test"), 250)
 	requireCode(t, c.do("AUTH PLAIN %s", plainAuth(testMailbox, testPassword)), 235)
 
-	if got := code(t, c.do("MAIL FROM:<someone-else@example.com>")); got != 550 {
-		t.Errorf("MAIL FROM mismatch on 587 = %d, want 550", got)
-	}
-	if be.submitCount() != 0 {
-		t.Errorf("the backend was called %d times, want 0", be.submitCount())
+	be.setSubmitErr(&backend.APIError{Kind: backend.ErrKindAuthFailed, StatusCode: 403})
+	requireCode(t, c.do("MAIL FROM:<someone-else@example.com>"), 250)
+	requireCode(t, c.do("RCPT TO:<a@example.com>"), 250)
+	requireCode(t, c.do("DATA"), 354)
+	c.write(testMessage + ".\r\n")
+	requireCode(t, c.readReply(), 550)
+	if be.submitCount() != 1 {
+		t.Errorf("the backend was called %d times, want 1", be.submitCount())
 	}
 }
 
