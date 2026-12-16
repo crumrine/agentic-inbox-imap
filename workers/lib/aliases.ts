@@ -123,15 +123,15 @@
  * would say "may send as brian@anything", which is the same hole wearing a
  * different hat (see DEV-699: alias creation does not validate domains).
  *
- * A wildcard grants send-as for `brian@X` on exactly one condition: the
- * message being answered was **actually delivered to `brian@X`**, which is
+ * A wildcard grants send-as for `brian@X` only when
+ * a message was **actually delivered to `brian@X`** here, which is
  * what `delivered_to` records. That column is written in one place, from the
  * resolution above, and the message physically arriving proves Cloudflare
  * routes that domain here. `readDeliveryAlias` makes that precondition an
  * argument rather than a naming convention: its wildcard half is off unless
  * the caller passes `allowWildcard`, and the only two callers that may are the
- * ones holding a delivered address. Compose has no such address and falls back
- * to the mailbox's own, which is correct and safe.
+ * ones holding a delivered address. For a new message, resolveSelectedSender
+ * checks the authenticated mailbox for that exact delivery before sending.
  */
 
 import type { Env } from "../types";
@@ -443,8 +443,8 @@ export async function isAlias(env: AliasEnv, address: string): Promise<boolean> 
 /**
  * Every alias pointing at one mailbox.
  *
- * This is the only operation that scans, and it is only ever called by the
- * settings page. `resolveAlias` — the one on a delivery path — is a keyed read.
+ * This is the only operation that scans, used by the settings page and
+ * the compose picker. `resolveAlias` — the one on a delivery path — is a keyed read.
  *
  * The mailbox is mirrored into R2 `customMetadata` so a listing answers from
  * the list call alone; the `get` fallback covers records written before that

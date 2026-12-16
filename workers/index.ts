@@ -14,6 +14,7 @@ import { sendEmail } from "./email-sender";
 import { storeAttachments, type StoredAttachment } from "./lib/attachments";
 import {
 	applySendAs,
+	resolveSelectedSender,
 	validateSenderWithAliases,
 	SenderValidationError,
 	generateMessageId,
@@ -115,6 +116,7 @@ const AliasNameBody = z.object({
 });
 
 const DraftBody = z.object({
+	from: z.string().email().optional(),
 	to: z.string().optional(),
 	cc: z.string().optional(),
 	bcc: z.string().optional(),
@@ -309,23 +311,24 @@ app.get("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 
 app.post("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 	const mailboxId = c.req.param("mailboxId")!;
-	const body = SendEmailRequestSchema.parse(await c.req.json());
+	const request = SendEmailRequestSchema.safeParse(await c.req.json());
+	if (!request.success) return c.json({ error: request.error.issues[0].message }, 400);
+	const body = request.data;
 	const { to, cc, bcc, subject, html, text, attachments, in_reply_to, references, thread_id, from_name } = body;
 
-	// A brand-new message has no message it is answering, so there is no
-	// routing address to inherit and nothing to infer one from: compose sends
-	// as the mailbox itself. Automatic send-as lives in the reply and forward
-	// routes, which do have an original to read `delivered_to` off.
-	//
-	// The mailbox's own address has no alias record, so it has no configured
-	// display name either: the identity here is the address alone, and
-	// `from_name` keeps working exactly as it did.
-	const from = applySendAs(body.from, { address: mailboxId.toLowerCase() }, from_name);
+	// Explicit string selections use the alias's current display name. A
+	// missing or re-pointed alias must never fall back to the personal address.
+	const selected = typeof body.from === "object" ? body.from.email : body.from;
+	const identity = await resolveSelectedSender(c.env, c.var.mailboxStub, mailboxId, selected ?? mailboxId);
+	if (!identity) {
+		return c.json({ error: "From address is no longer available for this mailbox" }, 400);
+	}
+	const from = applySendAs(typeof body.from === "object" ? body.from : undefined, identity, from_name);
 
 	let toStr: string, fromEmail: string, fromDomain: string;
 	try {
 		({ toStr, fromEmail, fromDomain } = await validateSenderWithAliases(
-			c.env, to, from, mailboxId,
+			c.env, to, from, mailboxId, [identity.address],
 		));
 	} catch (e) {
 		if (e instanceof SenderValidationError) return c.json({ error: e.message }, 400);
@@ -373,7 +376,13 @@ app.post("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 
 app.post("/api/v1/mailboxes/:mailboxId/drafts", async (c: AppContext) => {
 	const mailboxId = c.req.param("mailboxId")!;
-	const { to, cc, bcc, subject, body, in_reply_to, thread_id, draft_id } = DraftBody.parse(await c.req.json());
+	const request = DraftBody.safeParse(await c.req.json());
+	if (!request.success) return c.json({ error: request.error.issues[0].message }, 400);
+	const { from, to, cc, bcc, subject, body, in_reply_to, thread_id, draft_id } = request.data;
+	const sender = from?.toLowerCase() ?? mailboxId.toLowerCase();
+	if (!await resolveSelectedSender(c.env, c.var.mailboxStub, mailboxId, sender)) {
+		return c.json({ error: "From address is no longer available for this mailbox" }, 400);
+	}
 	const stub = c.var.mailboxStub;
 	// not atomic — create-then-delete would be safer
 	const replaced = draft_id ? await stub.deleteEmail(draft_id) : null;
@@ -381,7 +390,7 @@ app.post("/api/v1/mailboxes/:mailboxId/drafts", async (c: AppContext) => {
 	const messageId = crypto.randomUUID();
 	const now = new Date().toISOString();
 	await stub.createEmail(Folders.DRAFT, {
-		id: messageId, subject: subject || "", sender: mailboxId.toLowerCase(),
+		id: messageId, subject: subject || "", sender,
 		recipient: (to || "").toLowerCase(), cc: cc?.toLowerCase() || null, bcc: bcc?.toLowerCase() || null,
 		date: now, body, in_reply_to: in_reply_to || null, email_references: null,
 		thread_id: thread_id || in_reply_to || messageId,

@@ -6,6 +6,7 @@ import { Banner, Button, Dialog, Input, Text } from "@cloudflare/kumo";
 import { FloppyDiskIcon, PaperPlaneTiltIcon } from "@phosphor-icons/react";
 import { useParams } from "react-router";
 import { useComposeForm } from "~/hooks/useComposeForm";
+import ComposeFrom from "./ComposeFrom";
 import RichTextEditor from "./RichTextEditor";
 import { useUIStore } from "~/hooks/useUIStore";
 
@@ -18,6 +19,7 @@ export default function ComposeEmail() {
 	const { isComposeModalOpen, closeComposeModal } = useUIStore();
 
 	const {
+		showFrom, from, setFrom,
 		to,
 		setTo,
 		cc,
@@ -49,6 +51,9 @@ export default function ComposeEmail() {
 				</Dialog.Title>
 				<form onSubmit={(e) => handleSend(e, closeComposeModal)} className="space-y-4">
 					{error && <Banner variant="error" text={error} />}
+					{showFrom && mailboxId && (
+						<ComposeFrom mailbox={mailboxId} value={from} onChange={setFrom} />
+					)}
 					<div className="flex items-center gap-2">
 						<div className="flex-1">
 							<Input

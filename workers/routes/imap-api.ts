@@ -60,13 +60,13 @@ import { normalizeAddress } from "../lib/aliases";
 import {
 	generateMessageId,
 	resolveMessageSendAs,
+	resolveSelectedSender,
 	type SendAsIdentity,
-	SenderValidationError,
-	validateSenderWithAliases,
 } from "../lib/email-helpers";
 import {
 	buildRawMime,
 	type RawMimeAttachment,
+	prepareSubmissionHeaders,
 	rewriteFromAddress,
 	storeRawMime,
 } from "../lib/raw-mime";
@@ -82,7 +82,7 @@ export const IMAP_API_BASE = "/api/imap/v1";
  * here cannot reach the `AI` binding by accident.
  */
 // `EMAIL_ADDRESSES` is here because submission consults the alias registry
-// (`validateSenderWithAliases`, `resolveSendAs`), whose `AliasEnv` includes
+// (`resolveSelectedSender`, `resolveSendAs`), whose `AliasEnv` includes
 // it. `DOMAINS` is not: nothing on this path reads it, and which domains a
 // wildcard alias covers is settled by where a message arrived, not by config.
 export type ImapApiEnv = Pick<
@@ -1313,71 +1313,18 @@ const SUBMIT_EMPTY_BODY = { error: "Empty message" } as const;
  * work. The gateway has the real RCPT TO list; it passes it here and it is
  * what gets used.
  *
- * ## Sender validation runs twice, on purpose
+ * Both sender fields are checked against the authenticated mailbox.
+ * An exact alias requires a current registration. A wildcard also requires
+ * previous delivery to this exact address in this mailbox.
  *
- * Once on the SMTP envelope (`envelopeFrom`) and once on the message's own
- * `From:` header. A client that authenticated as one mailbox and put another
- * address in either place is refused. Both go through the same
- * `validateSenderWithAliases` the SPA send paths use, rather than a
- * hand-rolled comparison, so there is exactly one definition of "the sender
- * matches".
+ * ## Explicit and automatic send-as
  *
- * ## Aliases (DEV-692 part two)
- *
- * "Matches" means the mailbox's own address **or** an address the registry
- * says aliases to it. This path used the synchronous `validateSender`, which
- * accepts only the mailbox's own address, so a real mail client could not send
- * as `info@` at all — the one client where there is no server-side reply flow
- * to pick the address for the user, and so the one that most needs to be able
- * to say it itself. Nothing is inferred: `validateSenderWithAliases` reads
- * `aliases/{from}.json` and checks it points here. An address on a configured
- * domain with no record is still refused, exactly as before.
- *
- * ## The bytes are the client's bytes
- *
- * What goes to the upstream, what goes to R2 and what `/raw` later serves are
- * the same buffer. Nothing here re-encodes the message: an MSA that rewrites
- * a submission breaks S/MIME signatures and mangles anything the builder does
- * not model. The two exceptions are a message with no `Message-ID:` at all,
- * below, and automatic send-as, next.
- *
- * ## Automatic send-as (DEV-692 part three)
- *
- * Part two made an alias *permitted* here: the client picks the From address
- * and this endpoint stopped refusing it. That is enough for a client that can
- * pick — macOS Mail can — and no help at all to iOS Mail, which only ever
- * emits the account address. So a reply to something that arrived at `info@`
- * went back out as the mailbox, which is the bug the whole feature exists to
- * fix, on the one client the user actually sends from.
- *
- * `resolveSubmissionSendAs` below rewrites the From address, but only when the
- * client is demonstrably using its default. If the client set From to anything
- * other than the mailbox's own address that is a deliberate choice by a client
- * that supports alias selection, and it is honoured untouched — silently
- * overriding it would be a worse bug than the one being fixed. There is no way
- * to tell "the user chose the default" from "the client can only produce the
- * default", so confining the rewrite to the default is what keeps this from
- * overriding intent.
- *
- * The rewrite changes the `From:` header **in the raw bytes** and the SMTP
- * envelope sender together. Either alone is an inconsistent message: a
- * mismatched envelope is what SPF and DMARC alignment are checked against.
- *
- * `rewriteFromAddress` splices the address in place rather than rebuilding the
- * message, so the byte-exactness above still holds everywhere except that one
- * span — `Message-ID:` included, which is what keeps the client's own APPENDed
- * Sent copy able to deduplicate against the row written here.
- *
- * ## Per-alias display names
- *
- * An alias can carry a display name, and when it does the rewrite replaces the
- * whole `From:` value rather than only the address: a reply from `info@` goes
- * out as `Support <info@example.com>` instead of inheriting the phone's account
- * name. A name configured as the empty string is a real setting meaning "no
- * display name", and produces the bare `<info@example.com>` form. An alias with
- * nothing configured is untouched in every respect — the client's own display
- * name survives verbatim, exactly as before. The whole edit still lives inside
- * the `From:` header's span.
+ * A native client can choose an alias in either sender field. A Bcc
+ * sendas+local@domain selects local@domain without per-device setup.
+ * Explicit selections must agree and belong to this mailbox. Only when
+ * none was supplied do we infer a reply identity from the direct parent.
+ * Keep the SMTP sender, header bytes and Sent metadata together. Never
+ * rebuild the MIME body or change a client-supplied Message-ID.
  *
  * ## Message-ID is preserved, and that is load-bearing
  *
@@ -1412,8 +1359,8 @@ imapApi.post("/:mailboxId/submit", async (c) => {
 
 	// Envelope first, so a mismatched MAIL FROM is refused without reading a
 	// 5 MiB body off the wire.
-	const envelopeCheck = await checkSender(c.env, envelope.to, envelope.from, mailboxId);
-	if (envelopeCheck) return c.json({ error: `Envelope sender rejected: ${envelopeCheck}` }, 403);
+	const envelopeIdentity = await resolveSelectedSender(c.env, stub, mailboxId, envelope.from);
+	if (!envelopeIdentity) return c.json({ error: "Envelope sender rejected" }, 403);
 
 	const raw = await readBoundedBody(c.req.raw, IMAP_SUBMIT_MAX_BYTES);
 	if (raw === TOO_LARGE) return c.json(tooLargeBody(null), 413);
@@ -1421,11 +1368,7 @@ imapApi.post("/:mailboxId/submit", async (c) => {
 
 	const parsed = await parseAppendMessage(raw);
 
-	// The header `From:`, through the same validator. `parsed.sender` is the
-	// address already lowercased; a message with no From at all arrives here
-	// as "" and is refused, which is the right answer.
-	const headerCheck = await checkSender(c.env, envelope.to, parsed.sender, mailboxId);
-	if (headerCheck) return c.json({ error: `From header rejected: ${headerCheck}` }, 403);
+	if (!parsed.sender) return c.json({ error: "From header required" }, 403);
 
 	const limited = await stub.checkSendRateLimitDetailed();
 	if (limited) {
@@ -1434,37 +1377,47 @@ imapApi.post("/:mailboxId/submit", async (c) => {
 		});
 	}
 
-	let outbound = raw;
-	// The envelope sender and the Sent row's `sender`, which automatic send-as
-	// moves in step with the `From:` header — see the block comment above.
-	let envelopeFrom = envelope.from;
-	let sender = parsed.sender;
+	// Only the SMTP recipient list can select an alias. A header alone
+	// cannot authorize it, and the selector must never reach delivery.
+	const selectors = envelope.to.map(normalizeAddress).filter(r => r.startsWith("sendas+"));
+	const recipients = envelope.to.filter(r => !normalizeAddress(r).startsWith("sendas+"));
+	const requested = new Set([envelopeIdentity.address, parsed.sender].filter(a => a !== mailboxId));
+	if (selectors.length) requested.add(selectors[0].slice("sendas+".length));
+	if (selectors.length > 1 || !recipients.length || requested.size > 1) {
+		return c.json({ error: "Ambiguous sender or missing recipient" }, 403);
+	}
 
-	const sendAs = await resolveSubmissionSendAs(c.env, stub, mailboxId, envelope.from, parsed);
+	const [explicit] = requested;
+	const sendAs = explicit
+		? await resolveSelectedSender(c.env, stub, mailboxId, explicit)
+		: await resolveSubmissionSendAs(c.env, stub, mailboxId, envelope.from, parsed);
+	if (explicit && !sendAs) {
+		return c.json({ error: "From header or send-as address rejected" }, 403);
+	}
+
+	let sender = mailboxId;
+	let outbound = raw;
 	if (sendAs) {
-		// `sendAs.name` is the alias's configured display name, or undefined
-		// when it has none — in which case the client's own display name is
-		// left exactly where it is, as it always was.
 		const rewritten = rewriteFromAddress(raw, parsed.sender, sendAs.address, sendAs.name);
-		if (rewritten) {
-			outbound = rewritten;
-			envelopeFrom = sendAs.address;
+		if (rewritten || (parsed.sender === sendAs.address && sendAs.name === undefined)) {
+			outbound = rewritten ?? raw;
 			sender = sendAs.address;
+		} else if (explicit) {
+			return c.json({ error: "Cannot apply selected sender" }, 403);
 		} else {
-			// A `From:` this cannot splice unambiguously. Falling through sends
-			// the client's bytes untouched, which is the pre-send-as behaviour:
-			// the reply goes out as the mailbox rather than the alias. Worth a
-			// line in the log, not worth refusing a send over.
 			console.error("SUBMIT: could not rewrite From for automatic send-as; sending as the mailbox");
 		}
 	}
+	const prepared = prepareSubmissionHeaders(outbound, mailboxId, sender, selectors[0]);
+	if (!prepared) return c.json({ error: "Invalid sender or send-as selector" }, 403);
+	outbound = prepared;
 
 	// RFC 4409 §8.1: supply a Message-ID when the submission has none. Done by
 	// prepending a header line — header order is free in RFC 5322 — so the
 	// bytes sent, the bytes stored and the id reported all still agree.
 	let messageId = parsed.messageId;
 	if (!messageId) {
-		const fromDomain = mailboxId.split("@")[1] ?? "invalid";
+		const fromDomain = sender.split("@")[1] ?? "invalid";
 		messageId = generateMessageId(fromDomain).outgoingMessageId;
 		outbound = concatBytes(
 			new TextEncoder().encode(`Message-ID: <${messageId}>\r\n`),
@@ -1482,7 +1435,9 @@ imapApi.post("/:mailboxId/submit", async (c) => {
 	// first and deliver in `waitUntil` because their caller is a browser that
 	// wants a 202; here the caller is an SMTP listener holding a client
 	// connection open for a real answer.
-	const delivery = await deliverToEnvelope(c.env.EMAIL, envelopeFrom, envelope.to, outbound);
+	const sent = outbound === raw ? parsed : await parseAppendMessage(outbound);
+	if (sent.sender !== sender) return c.json({ error: "Sender mismatch after rewrite" }, 403);
+	const delivery = await deliverToEnvelope(c.env.EMAIL, sender, recipients, outbound);
 	if (delivery.delivered.length === 0) {
 		return c.json({ error: `Upstream send failed: ${delivery.reason}` }, 502);
 	}
@@ -1505,13 +1460,13 @@ imapApi.post("/:mailboxId/submit", async (c) => {
 		// back into the thread view. The envelope list is not persisted.
 		recipient: parsed.recipient,
 		cc: parsed.cc,
-		bcc: parsed.bcc,
+		bcc: sent.bcc,
 		date: new Date().toISOString(),
 		body: parsed.body,
 		inReplyTo: parsed.inReplyTo,
 		references: parsed.references,
 		threadId: parsed.references[0] ?? parsed.inReplyTo ?? emailId,
-		rawHeaders: parsed.rawHeaders,
+		rawHeaders: sent.rawHeaders,
 		rawKey: stored.raw_key,
 		rfc822Size: outbound.byteLength,
 		// `outbound`, not `raw`: those differ by a generated Message-ID
@@ -1542,7 +1497,7 @@ imapApi.post("/:mailboxId/submit", async (c) => {
 		// the call succeeds; the gateway needs the list to tell the client
 		// which recipients to retry, and re-submitting the whole message would
 		// double-deliver to everyone who did get it.
-		console.error(`SUBMIT: ${delivery.failed.length} of ${envelope.to.length} recipients failed`);
+		console.error(`SUBMIT: ${delivery.failed.length} of ${recipients.length} recipients failed`);
 	}
 
 	return c.json({
@@ -1603,13 +1558,7 @@ function parseEnvelope(
  * Three conditions, all of which must hold. Each is a guard against a
  * different way this could be wrong:
  *
- * 1. **The client is using its default.** Both the message's `From:` and the
- *    SMTP envelope sender are the mailbox's own address. iOS Mail can produce
- *    nothing else, which is why this feature is needed at all; a client that
- *    put an alias in either place chose it deliberately and is honoured
- *    untouched. "The user picked the default" and "the client can only emit
- *    the default" are indistinguishable from here, so the default is the only
- *    thing safe to overwrite.
+ * 1. The client did not select an alias in either sender field or Bcc.
  *
  * 2. **It is a reply to a message this mailbox actually holds, which knows
  *    where it was delivered.** No `In-Reply-To`/`References` means a fresh
@@ -1630,15 +1579,6 @@ function parseEnvelope(
  *    block comment on `resolveReplyFrom` for why that matters. The same read
  *    also yields the alias's configured display name, which the rewrite puts
  *    on the header alongside the address.
- *
- * A domain-wildcard alias (`brian@`) reaches this path through condition 2 and
- * nothing else, and that is the intended shape rather than a gap. `checkSender`
- * above runs before any of this, on the address the *client* chose, and it
- * consults the exact registry only — so a client that names a wildcard-covered
- * address itself is refused, while a client using its default and answering a
- * message that really arrived at `brian@b.example` is rewritten to it. The
- * asymmetry is the point: condition 2 is delivery evidence, and a From header
- * a client typed is not.
  */
 async function resolveSubmissionSendAs(
 	env: ImapApiEnv,
@@ -1661,29 +1601,6 @@ async function resolveSubmissionSendAs(
 
 	const identity = await resolveMessageSendAs(env, stub, mailboxId, original);
 	return identity.address === mailboxId ? null : identity;
-}
-
-/**
- * Run sender validation and return its message, or null when it passes.
- *
- * Wrapping rather than reimplementing matters: this is the invariant the whole
- * app rests on, and a second copy of the comparison here is how the two would
- * eventually disagree. Async because the alias check is one keyed R2 read —
- * and it is skipped entirely when From already equals the mailbox.
- */
-async function checkSender(
-	env: ImapApiEnv,
-	to: string[],
-	from: string,
-	mailboxId: string,
-): Promise<string | null> {
-	try {
-		await validateSenderWithAliases(env, to, from, mailboxId);
-		return null;
-	} catch (e) {
-		if (e instanceof SenderValidationError) return e.message;
-		throw e;
-	}
 }
 
 /**

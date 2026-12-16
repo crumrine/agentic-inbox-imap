@@ -113,6 +113,22 @@ export const SendEmailRequestSchema = z
 	})
 	.refine((data) => data.html || data.text, {
 		message: "Either 'html' or 'text' must be provided",
+	})
+	.transform((body, ctx) => {
+		const reserved = (address: string) => /^sendas\+/i.test(address);
+		const copies = [body.bcc ?? []].flat();
+		const selectors = copies.filter(reserved);
+		const selected = selectors[0]?.slice("sendas+".length).toLowerCase();
+		const from = typeof body.from === "string" ? body.from : body.from?.email;
+		if ([body.to, body.cc ?? []].flat().some(reserved) || selectors.length > 1 ||
+			(selected !== undefined && (!z.string().email().safeParse(selected).success ||
+				(from && from.toLowerCase() !== selected)))) {
+			ctx.addIssue({ code: "custom", message: "Use one sendas+ address in Bcc and no conflicting From." });
+			return z.NEVER;
+		}
+		if (!selected) return body;
+		const bcc = copies.filter(address => !reserved(address));
+		return { ...body, from: selected, bcc: bcc.length ? bcc : undefined };
 	});
 
 export const SendEmailResponseSchema = z.object({

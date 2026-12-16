@@ -172,6 +172,7 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	const forwardMutation = useForwardEmail();
 	const deleteEmailMutation = useDeleteEmail();
 
+	const [from, setFrom] = useState("");
 	const [to, setTo] = useState("");
 	const [cc, setCc] = useState("");
 	const [bcc, setBcc] = useState("");
@@ -201,6 +202,7 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 			sigBlock,
 		);
 		setError(null);
+		setFrom(composeOptions.mode === "new" ? composeOptions.draftEmail?.sender || "" : "");
 		setTo(initialFields.to);
 		setCc(initialFields.cc);
 		setBcc(initialFields.bcc);
@@ -209,10 +211,14 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		setBody(initialFields.body);
 	}, [composeOptions, currentMailbox?.email, sigBlock]);
 
+	const showFrom = composeOptions.mode === "new";
+	const selectedFrom = showFrom && from && from !== mailboxId ? from : undefined;
+
 	const handleSaveDraft = async () => {
 		if (!mailboxId || isSending) return; setIsSavingDraft(true); setError(null);
 		try {
 			await saveDraftMutation.mutateAsync({ mailboxId, draft: {
+				from: selectedFrom,
 				to,
 				cc: cc || undefined,
 				bcc: bcc || undefined,
@@ -239,13 +245,9 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		if (toRecipients.length === 0) { setError("Add at least one recipient."); return; }
 		const ccRecipients = splitEmailList(cc); const bccRecipients = splitEmailList(bcc);
 		const fromName = currentMailbox.settings?.fromName || currentMailbox.name;
-		// No `from`, on purpose (DEV-692 part two). The server picks the
-		// sending address: the reply and forward routes send back out as the
-		// address the original was delivered to, so a thread that arrived at
-		// an alias stays on that alias, and compose falls back to the
-		// mailbox's own address — which is exactly what this used to send.
-		// `from_name` keeps the display name on the envelope either way.
+		// Omit From on replies and forwards so the server inherits the thread identity.
 		const emailData = {
+			from: selectedFrom,
 			to: toEmailListValue(toRecipients),
 			cc: toEmailListValue(ccRecipients),
 			bcc: toEmailListValue(bccRecipients),
@@ -267,5 +269,5 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		finally { setIsSending(false); }
 	};
 
-	return { to, setTo, cc, setCc, bcc, setBcc, showCcBcc, setShowCcBcc, subject, setSubject, body, setBody, error, setError, isSavingDraft, isSending, formTitle, handleSaveDraft, handleSend, closeCompose, closePanel };
+	return { showFrom, from, setFrom, to, setTo, cc, setCc, bcc, setBcc, showCcBcc, setShowCcBcc, subject, setSubject, body, setBody, error, setError, isSavingDraft, isSending, formTitle, handleSaveDraft, handleSend, closeCompose, closePanel };
 }

@@ -120,8 +120,7 @@ export function validateSender(
  * So `proven` is not "addresses the caller would like allowed". It is the
  * output of `resolveSendAs`, which can only ever return the mailbox's own
  * address or one re-resolved from a stored `delivered_to`. Anything else
- * passed here would be the caller granting itself a spoof, which is why the
- * two call sites are the reply and forward routes and nothing else.
+ * passed here would let the caller grant itself a spoof.
  */
 export async function validateSenderWithAliases(
 	env: AliasEnv,
@@ -222,10 +221,10 @@ export interface SendAsIdentity {
  * `resolveInboundDelivery` is the other, on the envelope recipient itself;
  * everything here is that same address read back out of the column it wrote.
  *
- * `sentFrom` is a Sent row's sender, not delivery evidence. It can select an
+ * `sentFrom` is a selected address or a Sent row's sender, never evidence. It can select an
  * exact alias without inbound history; a wildcard is allowed only when the
  * caller also supplies the same address read from an inbound `delivered_to`.
- * `resolveMessageSendAs` obtains that evidence from this mailbox's stored mail.
+ * `resolveSelectedSender` obtains that evidence from this mailbox's stored mail.
  * An inbound row without `delivered_to` still falls back to the mailbox.
  *
  * The extra `hasMailbox` check applies the same precedence outbound that
@@ -267,10 +266,23 @@ export async function resolveMessageSendAs(
 	if (original.folder_id !== Folders.SENT) {
 		return resolveSendAs(env, mailboxId, original.delivered_to);
 	}
-	const sender = normalizeAddress(original.sender);
+	return await resolveSelectedSender(env, stub, mailboxId, original.sender)
+		?? { address: normalizeAddress(mailboxId) };
+}
+
+/** An explicit choice must succeed as requested or fail, never silently fall back. */
+export async function resolveSelectedSender(
+	env: AliasEnv,
+	stub: DurableObjectStub<MailboxDO>,
+	mailboxId: string,
+	requested: string,
+): Promise<SendAsIdentity | null> {
+	const sender = normalizeAddress(requested);
+	if (!sender) return null;
 	if (sender === normalizeAddress(mailboxId)) return { address: sender };
 	const deliveredTo = await stub.hasReceivedAddress(sender) ? sender : null;
-	return resolveSendAs(env, mailboxId, deliveredTo, sender);
+	const identity = await resolveSendAs(env, mailboxId, deliveredTo, sender);
+	return identity.address === sender ? identity : null;
 }
 
 /**
