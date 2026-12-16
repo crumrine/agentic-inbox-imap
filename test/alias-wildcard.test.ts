@@ -35,15 +35,9 @@
  *
  * ## Outbound: the risk is granting a spoof
  *
- * A wildcard must never mean "may send as brian@anything". The permission
- * comes from one place only — the message being answered having *arrived* at
- * that address, which is what `delivered_to` records — and everything without
- * that evidence has to fall back to the mailbox's own address. So compose, a
- * reply to a row with NULL `delivered_to`, and a bare From-header lookup are
- * all asserted to fall back, and both real send paths (the SPA's reply route
- * and SMTP submission) are asserted to use the delivered address, because
- * "green suite, wrong surface" is the specific way this feature has been
- * reported finished before.
+ * A wildcard needs actual delivery to the exact address. An unselected new
+ * message uses the mailbox. A client-selected address without delivery
+ * evidence is refused. A default-From reply can inherit its parent's alias.
  */
 
 import {
@@ -672,16 +666,14 @@ describe("send-as on the SMTP submission path", () => {
 		expect(fromLine(email.sent[0].raw ?? "")).toBe(`From: ${OWNER}`);
 	});
 
-	it("refuses a From the client set to a covered address itself", async () => {
-		// Deliberately narrow: at the moment this check runs there is no
-		// delivery evidence, only a header the client typed.
+	it("requires delivery evidence for the exact address the client selected", async () => {
 		await seedSubmitParent(COVERED_NET);
 		const email = fakeEmail();
 
-		const res = await submit(email, rawReply(COVERED_NET));
-
-		expect(res.status).toBe(403);
+		expect((await submit(email, rawReply(COVERED_COM))).status).toBe(403);
 		expect(email.sent).toHaveLength(0);
+		expect((await submit(email, rawReply(COVERED_NET))).status).toBe(200);
+		expect(email.sent[0].from).toBe(COVERED_NET);
 	});
 });
 

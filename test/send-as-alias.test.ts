@@ -88,6 +88,7 @@ beforeEach(async () => {
 // ── Fakes ─────────────────────────────────────────────────────────────
 
 interface SentMessage {
+	bcc?: string | string[];
 	from: string | { email: string; name: string };
 	to: string | string[];
 	subject: string;
@@ -623,5 +624,47 @@ describe("follow-ups to Sent messages preserve From", () => {
 		expect(email.sent).toHaveLength(1);
 		expect(fromAddressOf(email.sent[0])).toBe(expected);
 		expect(await sentSenders(ownerStub)).toEqual([kind === "default" ? OWNER : ALIAS, expected]);
+	});
+});
+
+describe("web compose identity", () => {
+	function post(email: FakeEmail, route: string, fields: Record<string, unknown>) {
+		return appFetch(email, `/api/v1/mailboxes/${OWNER}/${route}`, {
+			method: "POST", headers: { "content-type": "application/json" },
+			body: JSON.stringify({ to: OUTSIDER, subject: "New message", ...fields }),
+		});
+	}
+
+	it("keeps a selected alias on a draft, uses its configured name and rechecks ownership", async () => {
+		const email = fakeEmail();
+		await createAlias(env, ALIAS, OWNER, { name: "Support" });
+		const draft = await post(email, "drafts", { from: ALIAS, body: "Hi" });
+		expect(draft.status).toBe(201);
+		const { id } = await draft.json() as { id: string };
+		expect((await ownerStub.getEmail(id))?.sender).toBe(ALIAS);
+		const message = { from: ALIAS, from_name: "Personal", html: "Hi" };
+		expect((await post(email, "emails", message)).status).toBe(202);
+		expect(email.sent[0].from).toEqual({ email: ALIAS, name: "Support" });
+		await deleteAlias(env, ALIAS, OWNER);
+		expect((await post(email, "emails", message)).status).toBe(400);
+		expect((await post(email, "drafts", { from: ALIAS, draft_id: id, body: "Hi" })).status).toBe(400);
+		expect((await ownerStub.getEmail(id))?.sender).toBe(ALIAS);
+		expect(email.sent).toHaveLength(1);
+	});
+
+	it("accepts a proven wildcard via Bcc and strips only the reserved recipient", async () => {
+		const email = fakeEmail();
+		const address = "support@brand.example";
+		await createAlias(env, "support@", OWNER, { name: "Help" });
+		const message = { bcc: ["sendas+" + address, "blind@example.com"], html: "Hi" };
+		expect((await post(email, "emails", message)).status).toBe(400);
+		await seedInbound(ownerStub, "delivered", address);
+		expect((await post(email, "emails", { ...message, cc: "sendas+" + address })).status).toBe(400);
+		expect((await post(email, "emails", { ...message, from: ALIAS })).status).toBe(400);
+		expect((await post(email, "emails", message)).status).toBe(202);
+		expect(email.sent).toHaveLength(1);
+		expect(email.sent[0].from).toEqual({ email: address, name: "Help" });
+		expect(email.sent[0].bcc).toEqual(["blind@example.com"]);
+		expect(await sentSenders(ownerStub)).toEqual([address]);
 	});
 });

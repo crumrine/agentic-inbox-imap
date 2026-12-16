@@ -97,23 +97,25 @@ func TestCommandsBeforeAuthAreRefused(t *testing.T) {
 // Envelope
 // ---------------------------------------------------------------------
 
-// TestMailFromMismatchRejectedBeforeData is the defence-in-depth check. The
-// Worker enforces it too, but refusing here means the client is told before
-// it uploads a message that would be thrown away.
-func TestMailFromMismatchRejectedBeforeData(t *testing.T) {
-	be := newFakeBackend()
-	c := startRawClient(t, be)
-	authenticate(t, c)
-
-	lines := c.do("MAIL FROM:<someone-else@example.com>")
-	if got := code(t, lines); got != 550 {
-		t.Fatalf("MAIL FROM mismatch = %q, want 550", lines)
-	}
-
-	// And DATA is unreachable, so nothing was uploaded.
-	requireCode(t, c.do("RCPT TO:<a@example.com>"), 502)
-	if be.submitCount() != 0 {
-		t.Errorf("the backend was called %d times, want 0", be.submitCount())
+func TestAliasSubmissionKeepsAuthenticatedMailbox(t *testing.T) {
+	for _, denied := range []bool{false, true} {
+		be := newFakeBackend()
+		want := 250
+		if denied {
+			be.setSubmitErr(&backend.APIError{Kind: backend.ErrKindAuthFailed, StatusCode: 403})
+			want = 550
+		}
+		c := startRawClient(t, be)
+		authenticate(t, c)
+		requireCode(t, c.do("MAIL FROM:<sales@brand.example>"), 250)
+		requireCode(t, c.do("RCPT TO:<customer@example.com>"), 250)
+		requireCode(t, c.do("DATA"), 354)
+		c.write("From: sales@brand.example\r\n\r\nHello\r\n.\r\n")
+		requireCode(t, c.readReply(), want)
+		call, ok := be.lastSubmit()
+		if !ok || call.mailbox != testMailbox || call.envelopeFrom != "sales@brand.example" {
+			t.Fatalf("submission lost mailbox or alias: %+v", call)
+		}
 	}
 }
 

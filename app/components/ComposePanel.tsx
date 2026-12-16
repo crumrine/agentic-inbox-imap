@@ -6,6 +6,7 @@ import { Banner, Button, Input } from "@cloudflare/kumo";
 import { FloppyDiskIcon, PaperPlaneTiltIcon, XIcon } from "@phosphor-icons/react";
 import { useParams } from "react-router";
 import { useComposeForm } from "~/hooks/useComposeForm";
+import ComposeFrom from "./ComposeFrom";
 import RichTextEditor from "./RichTextEditor";
 
 export default function ComposePanel() {
@@ -15,6 +16,7 @@ export default function ComposePanel() {
 	}>();
 
 	const {
+		showFrom, from, setFrom,
 		to,
 		setTo,
 		cc,
@@ -64,6 +66,9 @@ export default function ComposePanel() {
 					{error && <Banner variant="error" text={error} />}
 
 					<div className="space-y-3">
+						{showFrom && mailboxId && (
+							<ComposeFrom mailbox={mailboxId} value={from} onChange={setFrom} />
+						)}
 						<div className="flex items-center gap-2">
 							<label className="text-sm font-medium text-kumo-subtle w-14 shrink-0">
 								To

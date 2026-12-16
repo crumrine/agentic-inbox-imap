@@ -283,34 +283,9 @@ func (s *session) Auth(mech string) (sasl.Server, error) {
 	}), nil
 }
 
-// Mail records the envelope sender.
-//
-// The sender must be the authenticated mailbox. The Worker enforces this
-// too, through validateSender, but doing it here means the client is told
-// before it uploads a message that will be refused, and the gateway is not
-// merely trusting that the far end checks.
-//
-// # Why the From: header is not checked here
-//
-// Only the envelope sender is verified. The From: header is left entirely
-// to the Worker, for three reasons.
-//
-// The envelope sender is what SMTP AUTH actually authorises, and it is
-// available before DATA. Checking it costs nothing and fails early.
-// The From: header is message content: reaching it means either buffering
-// the body, which this deliberately does not do, or a partial parse that
-// can disagree with the Worker's parser. Two parsers with different
-// opinions about a malformed header is a worse failure than one.
-//
-// The Worker also knows things this process does not. Which addresses a
-// mailbox may legitimately send as, aliases and plus-addressing included,
-// is policy that lives with validateSender. The gateway knows only the
-// mailbox id it authenticated, so a check here could reject a send-as the
-// Worker would have allowed, and it would reject it permanently.
-//
-// The mitigation is that the Worker's 403 maps to a clear 550, so a client
-// that does send a mismatched From: gets a precise permanent error rather
-// than silence.
+// Mail keeps the envelope sender separate from the authenticated mailbox.
+// Only the Worker has the current alias registry. It checks both MAIL FROM
+// and the message From against that mailbox before delivery (403 -> 550).
 func (s *session) Mail(from string, opts *gosmtp.MailOptions) error {
 	if s.mailbox == "" {
 		return gosmtp.ErrAuthRequired
@@ -326,14 +301,6 @@ func (s *session) Mail(from string, opts *gosmtp.MailOptions) error {
 			Message:      "A null return path is not accepted for submission",
 		}
 	}
-	if !strings.EqualFold(addr, s.mailbox) {
-		return &gosmtp.SMTPError{
-			Code:         550,
-			EnhancedCode: gosmtp.EnhancedCode{5, 7, 1},
-			Message:      "Sender must be the authenticated mailbox",
-		}
-	}
-
 	s.from = addr
 	s.rcpts = nil
 	return nil

@@ -143,10 +143,8 @@ export default function EmailPanel({ emailId }: { emailId: string }) {
 			if (toRecipients.length === 0) { toastManager.add({ title: "Cannot send: no valid recipient set on this draft.", variant: "error" }); return; }
 			const fromName = currentMailbox.settings?.fromName || currentMailbox.name;
 			const originalEmail = target.in_reply_to ? allMessages.find((msg) => msg.id === target.in_reply_to) : undefined;
-			// No `from`: the server picks the sending address, so a draft
-			// replying into a thread that arrived at an alias goes back out as
-			// that alias. See useComposeForm.handleSend.
 			const emailData = {
+				from: !target.in_reply_to && target.sender !== mailboxId ? target.sender : undefined,
 				to: toEmailListValue(toRecipients),
 				cc: toEmailListValue(splitEmailList(target.cc)),
 				bcc: toEmailListValue(splitEmailList(target.bcc)),

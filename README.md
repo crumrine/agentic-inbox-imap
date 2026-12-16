@@ -48,6 +48,26 @@ model, and a post-mortem of three failures that only appeared in production.
 
 Read the blog post to learn more about Cloudflare Email Service and how to use it with the Agents SDK, MCP, and from the Wrangler CLI: [Email for Agents](https://blog.cloudflare.com/email-for-agents/).
 
+## Start a message from an alias
+
+Use **From** in the web composer or your mail client with this mailbox’s
+SMTP server. Alternatively, leave From on the mailbox and add
+`sendas+support@brand.example` to **Bcc** to send as `support@brand.example`.
+The domain after `@` is the sending domain. Use one selector and at least
+one real recipient. Normal copies still receive the message.
+
+Register full addresses once in **Settings → Address Aliases**. A wildcard
+such as `support@` also works when this mailbox retains a delivery to the
+exact address outside Spam and still owns it. Conflicting or unauthorized
+choices stop the send. The server uses the alias display name when configured
+and changes a Reply-To pointing at the default mailbox to the alias.
+
+Use Bcc only with a client that submits blind copies in the same SMTP
+transaction as the real recipients. If the client sends them separately,
+the first transaction can leave as the default address before the server
+sees the selector. Use the From picker when in doubt. Deploy the Worker
+before the gateway and before using the reserved `sendas+` prefix.
+
 ## How to setup
 
 **Important**: Clicking the 'Deploy to Cloudflare' button is only one part of the setup. You must follow the **After deploying** steps as well. For a full step-by-step guide with screenshots, refer to this comment: 

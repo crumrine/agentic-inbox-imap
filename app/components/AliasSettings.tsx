@@ -185,6 +185,13 @@ export default function AliasSettings({ mailboxId }: { mailboxId: string }) {
 				full.
 			</p>
 
+			<p className="text-xs text-kumo-subtle mb-4">
+				Choose From when composing, or put <code>sendas+support@example.com</code> in
+				Bcc to send as <code>support@example.com</code> through this mailbox’s SMTP server.
+				For a wildcard, the full address must have received mail here outside Spam.
+				To use a new address immediately, register the full alias.
+			</p>
+
 			{isLoading ? (
 				<div className="flex justify-center py-6">
 					<Loader size="sm" />

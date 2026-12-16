@@ -27,7 +27,9 @@ type RateLimitStub = { checkSendRateLimit: () => Promise<string | null> };
 export async function handleReplyEmail(c: AppContext) {
 	const mailboxId = c.req.param("mailboxId") ?? "";
 	const id = c.req.param("id") ?? "";
-	const body = SendEmailRequestSchema.parse(await c.req.json());
+	const request = SendEmailRequestSchema.safeParse(await c.req.json());
+	if (!request.success) return c.json({ error: request.error.issues[0].message }, 400);
+	const body = request.data;
 	const { to, cc, bcc, subject, html, text, attachments, from_name } = body;
 
 	const stub = c.var.mailboxStub;
@@ -142,7 +144,9 @@ export async function handleReplyEmail(c: AppContext) {
 export async function handleForwardEmail(c: AppContext) {
 	const mailboxId = c.req.param("mailboxId") ?? "";
 	const id = c.req.param("id") ?? "";
-	const body = SendEmailRequestSchema.parse(await c.req.json());
+	const request = SendEmailRequestSchema.safeParse(await c.req.json());
+	if (!request.success) return c.json({ error: request.error.issues[0].message }, 400);
+	const body = request.data;
 	const { to, cc, bcc, subject, html, text, attachments, from_name } = body;
 
 	const stub = c.var.mailboxStub;

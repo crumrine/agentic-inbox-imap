@@ -17,6 +17,7 @@
  * breaks.
  */
 
+import { addressParser } from "postal-mime";
 import { deriveBodyStructure } from "../imap/bodystructure";
 
 const CRLF = "\r\n";
@@ -531,10 +532,46 @@ export function buildRawMime(input: BuildRawMimeInput): string {
 // -- From-header rewriting (SMTP submission send-as) -----------------------
 
 /**
- * Largest header block this will look at, in bytes. A message whose headers
- * run past this is not rewritten at all — the caller falls back to sending
- * the client's bytes untouched, which is the pre-existing behaviour and never
- * wrong, only less helpful.
+ * Bcc often exists only in the SMTP envelope. Never infer a selector from a
+ * visible recipient or deliver a client-supplied Bcc header to every recipient.
+ * Only edit complete top-level fields, including their folded continuations.
+ */
+export function prepareSubmissionHeaders(
+	raw: Uint8Array, mailbox: string, sender: string, selector?: string,
+): Uint8Array | null {
+	const size = headerBlockLength(raw);
+	if (size > REWRITE_MAX_HEADER_BYTES) return null;
+	const head = bytesToLatin1(raw.subarray(0, size));
+	let fromCount = 0;
+	let replyCount = 0;
+	let invalid = false;
+	const edited = head.replace(/^(from|reply-to|to|cc|bcc|sender)[ \t]*:([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)(\r?\n|$)/gim,
+		(field: string, key: string, value: string, newline: string) => {
+			const name = key.toLowerCase();
+			const addresses = addressParser(value.replace(/\r?\n/g, ""), { flatten: true })
+				.map(a => a.address?.toLowerCase());
+			if (name === "from") {
+				if (++fromCount > 1 || (sender !== mailbox && !isSingleMailbox(value))) invalid = true;
+				return field;
+			}
+			if (name === "reply-to" || name === "sender") {
+				if (sender === mailbox) return field;
+				if (name === "reply-to" && ++replyCount > 1) invalid = true;
+				if (!addresses.includes(mailbox)) return field;
+				if (addresses.length !== 1 || !isSingleMailbox(value)) invalid = true;
+				return name === "sender" ? "" : `Reply-To: ${sender}${newline}`;
+			}
+			for (const address of addresses) {
+				if (address?.startsWith("sendas+") && (name !== "bcc" || address !== selector)) invalid = true;
+			}
+			return name === "bcc" ? "" : field;
+		});
+	if (invalid || fromCount !== 1) return null;
+	return edited === head ? raw : concatBytes(latin1ToBytes(edited), raw.subarray(size));
+}
+
+/**
+ * Reject oversized submission headers before forwarding any blind recipient.
  *
  * The cap exists because the rewrite decodes the header region into a string
  * to work on it. The body never is: it is spliced back as the original bytes.

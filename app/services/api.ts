@@ -152,6 +152,7 @@ const api = {
 	saveDraft: (
 		mailboxId: string,
 		draft: {
+			from?: string;
 			to?: string;
 			cc?: string;
 			bcc?: string;

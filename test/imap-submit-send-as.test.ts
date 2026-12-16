@@ -7,25 +7,11 @@
  *
  *   POST /api/imap/v1/{mailbox}/submit?envelopeFrom=&envelopeTo=
  *
- * Part two made an alias *permitted* here — the client picks the From address
- * and the endpoint stopped refusing it. That helps a client that can pick, and
- * not at all the one the user actually sends from: iOS Mail only ever emits
- * the account address, so a reply to something that arrived at `info@` went
- * back out as the mailbox. This file pins the rewrite that fixes it, and, more
- * importantly, every case where the rewrite must *not* happen.
+ * 1. Explicit choices take precedence over a reply's inherited address.
+ *    Clients may set the header, the envelope, both, or a blind selector.
  *
- * Three things make this dangerous enough to test from both sides:
- *
- * 1. **Overriding an explicit choice is worse than the bug.** A client that
- *    set From to an alias itself (macOS Mail can) meant it. The rewrite is
- *    confined to the case where From is the mailbox's own address, which is
- *    the only value that could have come from a client with no picker.
- *
- * 2. **The bytes are the client's bytes.** This is the one path where the
- *    stored `.eml` is byte-exact by construction. The rewrite is the single
- *    intentional edit, so it is asserted as a diff: the From line changes and
- *    every other octet does not — `Message-ID:` above all, because the Sent
- *    copy the client APPENDs afterwards deduplicates against this row by it.
+ * 2. The body and Message-ID survive header edits so the client's own
+ *    APPEND of the Sent copy still deduplicates.
  *
  * 3. **The stored routing address is a hint, not an authorisation.**
  *    `delivered_to` was written when the message arrived; the alias can since
@@ -192,8 +178,9 @@ async function submit(
 	email: FakeEmail,
 	envelopeFrom: string,
 	body: string,
+	envelopeTo = OUTSIDER,
 ): Promise<Response> {
-	const search = new URLSearchParams({ envelopeFrom, envelopeTo: OUTSIDER });
+	const search = new URLSearchParams({ envelopeFrom, envelopeTo });
 	return app.request(
 		`${IMAP_API_BASE}/${OWNER}/submit?${search.toString()}`,
 		{ method: "POST", headers: { "content-type": "message/rfc822" }, body },
@@ -472,5 +459,91 @@ describe("follow-ups to Sent messages preserve From", () => {
 		expect(sent.from).toBe(expected);
 		expect(fromLine(sent.raw)).toBe(`From: ${expected}`);
 		expect(await sentSenders()).toEqual([kind === "default" ? OWNER : ALIAS, expected]);
+	});
+});
+
+describe("explicit submission identity", () => {
+	const alias = "help@brand.example";
+	const marker = "sendas+" + alias;
+	const fresh = rawReply({ inReplyTo: null, references: null });
+	beforeEach(async () => {
+		await createAlias(env, alias, OWNER, { name: "Brand Support" });
+	});
+
+	it.each([
+		[OWNER, alias, ""], [alias, OWNER, ""], [alias, alias, ""], [OWNER, OWNER, marker],
+	])("aligns envelope %s, From %s and blind selector %s", async (sender, from, selector) => {
+		const email = fakeEmail();
+		const body = fresh.replace(OWNER, `Personal <${from}>\r\nReply-To: Personal\r\n <${OWNER}>`);
+		const res = await submit(email, sender, body, [OUTSIDER, selector].filter(Boolean).join(","));
+		expect(res.status).toBe(200);
+		expect(email.sent).toHaveLength(1);
+		const sent = email.sent[0];
+		expect(sent.from).toBe(alias);
+		expect(sent.to).toBe(OUTSIDER);
+		expect(fromLine(sent.raw)).toBe(`From: Brand Support <${alias}>`);
+		expect(sent.raw).toContain(`Reply-To: ${alias}\r\n`);
+		expect(sent.raw).not.toContain(OWNER);
+		expect(sent.raw).toContain(fresh.slice(fresh.indexOf("To: ")));
+		expect(await sentSenders()).toEqual([alias]);
+	});
+
+	it("removes the control and folded Bcc header but delivers normal copies and keeps custom Reply-To", async () => {
+		const email = fakeEmail();
+		const body = fresh.replace("Subject:", `Cc: ${ALIAS}\r\nBcc: blind@example.com,\r\n ${marker}\r\nReply-To: custom@example.com\r\nSubject:`);
+		const res = await submit(email, OWNER, body, [OUTSIDER, ALIAS, "blind@example.com", marker].join(","));
+		expect(res.status).toBe(200);
+		expect(email.sent.map(m => m.to).sort()).toEqual([OUTSIDER, ALIAS, "blind@example.com"].sort());
+		for (const { raw } of email.sent) {
+			expect(raw).not.toMatch(/sendas\+|Bcc:|blind@example.com/i);
+			expect(raw).toContain("Reply-To: custom@example.com");
+			expect(raw).toContain(`Cc: ${ALIAS}`);
+		}
+		const [row] = await query<{raw_headers: string; bcc: string | null; raw_key: string}>(ownerStub,
+			"SELECT raw_headers, bcc, raw_key FROM emails WHERE folder_id = ?", Folders.SENT);
+		expect(row.raw_headers).not.toContain(OWNER);
+		expect(JSON.stringify(row)).not.toContain("sendas+");
+		expect(await (await env.BUCKET.get(row.raw_key))!.text()).toBe(email.sent[0].raw);
+	});
+
+	it.each([
+		[OWNER, fresh, marker],
+		[OWNER, fresh, OUTSIDER + ",sendas+wrong@brand.example"],
+		[OWNER, fresh, OUTSIDER + ",sendas+" + ALIAS],
+		[OWNER, fresh, OUTSIDER + ",sendas+help@unverified.example"],
+		[OWNER, fresh, OUTSIDER + "," + marker + "," + marker],
+		[OWNER, fresh.replace("To:", "Cc: " + marker + "\r\nTo:"), OUTSIDER + "," + marker],
+		[OWNER, fresh.replace("To:", "Bcc: " + marker + "\r\nTo:"), OUTSIDER],
+		[OWNER, fresh.replace(OWNER, CHOSEN), OUTSIDER + "," + marker],
+		[alias, fresh.replace(OWNER, CHOSEN), OUTSIDER],
+		[OWNER, fresh.replace(OWNER, OWNER + "\r\nFrom: " + OTHER), OUTSIDER + "," + marker],
+	])("rejects an unauthorized, conflicting or misplaced identity (case %#)", async (sender, body, recipients) => {
+		await createAlias(env, ALIAS, OTHER);
+		await createAlias(env, CHOSEN, OWNER);
+		await createAlias(env, "help@", OWNER);
+		const email = fakeEmail();
+		expect((await submit(email, sender, body, recipients)).status).toBe(403);
+		expect(email.sent).toHaveLength(0);
+		expect(await sentSenders()).toEqual([]);
+	});
+});
+
+describe("explicit wildcard identities", () => {
+	const address = "support@brand.example";
+	const fresh = rawReply({ inReplyTo: null, references: null });
+
+	it.each(["native", "bcc"])("checks exact delivery and current ownership for %s", async mode => {
+		await createAlias(env, "support@", OWNER, { name: "Brand" });
+		const email = fakeEmail();
+		const send = () => mode === "native"
+			? submit(email, address, fresh.replace(OWNER, address))
+			: submit(email, OWNER, fresh, OUTSIDER + ",sendas+" + address);
+		await seedOriginal(address);
+		expect((await send()).status).toBe(200);
+		expect(email.sent[0].from).toBe(address);
+		expect(fromLine(email.sent[0].raw)).toBe(`From: Brand <${address}>`);
+		await env.BUCKET.put(`mailboxes/${address}.json`, "{}");
+		expect((await send()).status).toBe(403);
+		expect(email.sent).toHaveLength(1);
 	});
 });
